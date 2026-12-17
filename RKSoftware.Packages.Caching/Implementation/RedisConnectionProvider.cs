@@ -28,6 +28,11 @@ namespace RKSoftware.Packages.Caching.Implementation
         #region props  
 
         /// <summary>
+        /// Opens a connection for the given options string, replaced in tests
+        /// </summary>
+        internal Func<string, IConnectionMultiplexer> Connect { get; init; } = options => ConnectionMultiplexer.Connect(options);
+
+        /// <summary>
         /// This flag indicates if particular connection is Sentinel one
         /// it is used to determine if it is possible to use Redis replica fore read
         /// </summary>
@@ -93,20 +98,29 @@ namespace RKSoftware.Packages.Caching.Implementation
 
                 _logRedisConnectionOpeneningInformation(_logger, null);
 
+                var multiplexerCount = _redisCacheSettings.ConnectionMultiplexerPoolSize ?? 1;
+                var multiplexers = new IConnectionMultiplexer[multiplexerCount];
+
                 try
                 {
-                    var multiplexerCount = _redisCacheSettings.ConnectionMultiplexerPoolSize ?? 1;
-                    _connectionMultiplexers = new IConnectionMultiplexer[multiplexerCount];
-
                     for (var i = 0; i < multiplexerCount; i++)
                     {
-                        _connectionMultiplexers[i] = ConnectionMultiplexer.Connect(GetOptionsString(_redisCacheSettings));
+                        multiplexers[i] = Connect(GetOptionsString(_redisCacheSettings));
                     }
+
+                    // assigned only when all are connected, as the field is read outside the lock
+                    _connectionMultiplexers = multiplexers;
                 }
                 catch (Exception ex)
                 {
                     _logRedisConnectionOpenError(_logger, ex);
-                    _connectionMultiplexers = null;
+
+                    // slots after the failed connect are still empty
+                    foreach (var multiplexer in multiplexers)
+                    {
+                        multiplexer?.Dispose();
+                    }
+
                     throw;
                 }
 
@@ -175,17 +189,20 @@ namespace RKSoftware.Packages.Caching.Implementation
                 return;
             }
 
-            if (disposing && _connectionMultiplexers != null)
+            if (disposing)
             {
                 lock (_multiplexerInitLock)
                 {
-                    foreach (var multiplexer in _connectionMultiplexers)
+                    if (_connectionMultiplexers != null)
                     {
-                        multiplexer.Close(true);
-                        multiplexer.Dispose();
-                    }
+                        foreach (var multiplexer in _connectionMultiplexers)
+                        {
+                            multiplexer.Close(true);
+                            multiplexer.Dispose();
+                        }
 
-                    _connectionMultiplexers = null;
+                        _connectionMultiplexers = null;
+                    }
                 }
             }
 
